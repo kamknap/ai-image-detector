@@ -135,6 +135,37 @@ SDXL 90,0%, GPT-Image 90,1%. Najłatwiejsze: COCOAI DALL·E 99,1%, SDXL 98,0%, S
 trudniejszy w OpenFake niż w COCOAI (np. Midjourney 86,7% vs 91,9%) — OpenFake ma bardziej zróżnicowane treści
 i nowsze wersje modeli. Pełna tabela: `models/eval/per_generator_test.csv`.
 
+## 3b. Porównanie EfficientNet-B0 vs ViT-S/16 (16.12.2026)
+
+ViT-S/16 (timm `vit_small_patch16_224.augreg_in21k_ft_in1k`, 21,67 M param., wejście 224 px, normalizacja 0,5/0,5,
+AdamW lr 1e-4, wd 0,05, 1 epoka rozbiegu przy 0,1 × lr — skokowo, potem cosinus, drop-path 0,1). Trening 73,9 min (T4),
+najlepsza epoka 7 (val_loss 0,189, val_acc 94,03%). Czas ≈ EfficientNet mimo 5× więcej parametrów — wąskim gardłem
+jest CPU (dekodowanie + augmentacja), więc czas treningu nie mierzy kosztu architektury.
+
+Testy (`ml/compare.py`, wyniki w `models/compare_eval_vs_eval_vits/`): parowany bootstrap 2000 prób (stratyfikowany
+po klasie), dokładny test McNemara (accuracy / recall / specyficzność), test DeLonga (AUC).
+
+| Zbiór | Metryka | EffNet-B0 | ViT-S/16 | Różnica ViT − EffNet [95% CI] | p |
+| --- | --- | --- | --- | --- | --- |
+| test | accuracy | 92,71% | 94,34% | +1,63 pp [+1,16; +2,11] | 1,3e-11 |
+| test | recall | 92,65% | 94,02% | +1,37 pp [+0,73; +1,99] | 3,9e-05 |
+| test | specyficzność | 92,77% | 94,66% | +1,88 pp [+1,20; +2,55] | 7,2e-08 |
+| test | AUC | 0,9790 | 0,9863 | +0,0073 [+0,0055; +0,0091] | 1,7e-15 |
+| test | ECE | 0,024 | 0,030 | +0,006 [+0,001; +0,010] | — |
+| test | log-loss | 0,204 | 0,184 | −0,020 [−0,036; −0,006] | — |
+| held-out | accuracy | 89,05% | 89,70% | +0,66 pp [−0,93; +2,25] | 0,46 |
+| held-out | recall | 86,09% | 85,10% | −0,99 pp [−3,40; +1,54] | 0,50 |
+| held-out | specyficzność | 92,00% | 94,30% | +2,30 pp [+0,33; +4,27] | 0,024 |
+| held-out | AUC | 0,9576 | 0,9673 | +0,0098 [+0,0021; +0,0176] | 0,016 |
+
+Luka generalizacji (spadek test → held-out; różnica spadków ViT − EffNet, 95% CI): accuracy 3,67 vs 4,64 pp
+(+0,97 [−0,70; +2,64]); recall 6,56 vs 8,92 pp (+2,36 [−0,38; +4,86]); AUC 0,0214 vs 0,0189 (−0,0025 [−0,0104; +0,0054]).
+
+Wnioski: ViT istotnie lepszy in-distribution (P1); brak dowodu lepszej generalizacji którejkolwiek architektury (P2) —
+punktowo ViT traci więcej w recall i staje się bardziej zachowawczy na nieznanym generatorze, przy nieco lepszym AUC.
+Zgodne raczej z Ojha i in. (CVPR 2023) niż z Coccomini i in. (2022). Różnice na held-out nie przetrwałyby korekty
+Holma (8 testów); jeden seed na model → potrzebne powtórzenia.
+
 ## 4. Decyzje metodologiczne — argumentacja do pracy
 
 Poniższe wybory warto wprost uzasadnić w rozdziale o metodzie, bo bezpośrednio wpływają na wiarygodność wyników:

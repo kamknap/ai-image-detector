@@ -126,3 +126,13 @@ trening już przeszedł — od Etapu 4 (ewaluacja). Trzymaj styl: po polsku, ite
   i analiza per źródło/generator: `docs/metodologia-i-postep.md`, sekcja 3a. Wyniki na Drive: `models/eval/`, `models/eval_last/`.
 - Do zrobienia: ViT-base do porównania, ablacje (`--no-aug`, `--no-pretrained`, `--img-size 224`), ew. ECE/diagram
   kalibracji w `eval.py`, eksport + integracja z ML Service.
+
+## Stan na 2026-12-16
+
+- **ViT-S/16 wytrenowany i oceniony** (`--arch vit_small --img-size 224 --lr 1e-4 --weight-decay 0.05 --warmup-epochs 1 --tag _vits`):
+  test acc 94,3% / AUC 0,986; held-out acc 89,7% / recall 85,1% / AUC 0,967.
+- **`ml/compare.py`** — porównanie dwóch modeli na tych samych obrazach (McNemar, DeLong, parowany bootstrap, luka generalizacji).
+  Wyniki i interpretacja: `docs/metodologia-i-postep.md`, sekcja 3b. ViT lepszy in-distribution, brak istotnej różnicy w generalizacji.
+- Brief dla promotora (Claude Docs): https://claude.ai/artifact/2FqzFdt224DsuqYteTYrkw
+- Następne: powtórzenia z seedami (np. 43, 44: `--seed 43 --tag _s43` / `_vits_s43`), czas inferencji na CPU (P4),
+  temperature scaling, ablacje EfficientNet (w tym `--img-size 224`), decyzja o modelu do wdrożenia.
