@@ -3,7 +3,9 @@ Test wplywu PIERWOTNEGO rozmiaru i ksztaltu obrazu na wyniki gotowych modeli (be
 
 Problem: wszystkie obrazy zapisano jako 200x200 px bez zachowania proporcji, a pierwotne rozmiary roznia
 sie miedzy klasami. Sprawdzamy, czy modele z tego korzystaja. Obrazy pochodza spoza treningu:
-  - OpenFake: ta sama rewizja co w budowie zbioru, ale dalsze pliki (budowa przejrzala pierwsze 120 000 wierszy),
+  - OpenFake: dalsze pliki niz w budowie zbioru (przejrzala pierwsze 120 000 wierszy). Rewizja z 14.11.2026
+    zniknela z Hugging Face, wiec kazdy obraz jest dodatkowo porownywany z openfake_extracted i odrzucany,
+    jesli juz tam jest,
   - COCOAI: tylko obrazy, ktorych nie ma w cocoai_extracted/_index.csv.
 
 Dwa rodzaje testow:
@@ -43,9 +45,10 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from prepare_data import COCOAI_LABEL_B, normalize_generator, save_resized
 
 OPENFAKE = "ComplexDataLab/OpenFake"
-OPENFAKE_REV = "00b2f0ae3f5f7684c4b00f794f4c500076a9355d"   # rewizja z budowy zbioru 14.11.2026
+OPENFAKE_REV = "d55c35d7425ae688a161c5026000352e0e91d331"   # stan z 22.12.2026 (rewizja z budowy, 00b2f0ae, usunieta)
 COCOAI = "Rajarshi-Roy-research/Defactify_Image_Dataset"
 SAVE_SIZE = 200
+FP_TOL = 2.0                    # prog zgodnosci odciskow obrazow (RMS w skali 0-255)
 MARGIN = 2.0                    # prog reguly decyzji [pp]
 MIN_N = 2000                    # mniejsza proba nie rozstrzyga
 SQUARE_TOL = 0.02               # |ln(szer/wys)| ponizej tego = obraz kwadratowy
@@ -68,7 +71,7 @@ def parse_args():
                    help="Efektywna liczebnosc dopasowanej proby, po ktorej konczymy pobieranie OpenFake")
     p.add_argument("--max-fake", type=int, default=12000)
     p.add_argument("--first-shard", type=int, default=300, help="Trening uzyl plikow ok. 0-31 z 608")
-    p.add_argument("--max-shards", type=int, default=16)
+    p.add_argument("--max-shards", type=int, default=17)
     p.add_argument("--batch-size", type=int, default=128)
     p.add_argument("--num-workers", type=int, default=2)
     p.add_argument("--n-boot", type=int, default=2000)
@@ -237,7 +240,89 @@ def list_parquet(repo, revision, prefix):
                   if f.startswith(prefix) and f.endswith(".parquet"))
 
 
-def openfake_tasks(path, shard, out_dir, c, args):
+def resolve_revision(repo, revision):
+    """Przypieta rewizja, a jesli autorzy ja usuneli: biezaca."""
+    from huggingface_hub import HfApi
+    from huggingface_hub.errors import RevisionNotFoundError
+    try:
+        return HfApi().dataset_info(repo, revision=revision).sha
+    except RevisionNotFoundError:
+        sha = HfApi().dataset_info(repo).sha
+        print(f"[UWAGA] rewizja {revision[:8]} nie istnieje, uzywam biezacej {sha[:8]}")
+        return sha
+
+
+def fingerprint(path):
+    """Odcisk obrazu: miniatura 8x8 RGB. Odporny na drobne roznice zapisu JPEG."""
+    from PIL import Image
+    with Image.open(path) as im:
+        return np.asarray(im.convert("RGB").resize((8, 8), Image.BOX), dtype=np.uint8).ravel()
+
+
+def known_fingerprints(args, pool, root):
+    """Odciski wszystkich obrazow OpenFake z wlasnego zbioru (liczone raz, potem z Drive)."""
+    cache = os.path.join(args.data_root, "size_test", "known_fp.npy")
+    files = sorted(glob.glob(os.path.join(root, "openfake_extracted", "*.jpg")))
+    if not files:
+        raise SystemExit(f"Brak obrazow OpenFake w {root}/openfake_extracted")
+    if os.path.exists(cache):
+        fp = np.load(cache)
+        if len(fp) == len(files):
+            return fp
+    t0 = time.time()
+    fp = np.stack(pool.map(fingerprint, files, chunksize=256))
+    np.save(cache, fp)
+    print(f"[openfake] odciski {len(fp)} obrazow ze zbioru: {time.time() - t0:.0f}s")
+    return fp
+
+
+def is_known(new, known, chunk=512):
+    """Dla kazdego odcisku: czy w zbiorze jest obraz o RMS roznicy <= FP_TOL."""
+    b = known.astype(np.float32)
+    bb = (b ** 2).sum(1)
+    out = []
+    for i in range(0, len(new), chunk):
+        a = new[i:i + chunk].astype(np.float32)
+        d2 = (a ** 2).sum(1)[:, None] + bb[None] - 2 * a @ b.T
+        out.append(d2.min(1) <= FP_TOL ** 2 * b.shape[1] + 1)   # +1: zapas na zaokraglenia float32
+    return np.concatenate(out)
+
+
+def check_first_rows(args, file, rev, known, n=64):
+    """Kontrola filtra: poczatek strumienia byl w zbiorze, wiec te obrazy MUSZA zostac rozpoznane."""
+    import pyarrow.parquet as pq
+    from huggingface_hub import HfFileSystem
+    from PIL import Image
+    tmp, fps = os.path.join(args.work_dir, "_chk.jpg"), []
+    with HfFileSystem().open(f"datasets/{OPENFAKE}@{rev}/{file}") as fh:
+        for b in pq.ParquetFile(fh).iter_batches(batch_size=16, columns=["image"]):
+            for ex in b.to_pylist():
+                save_resized(Image.open(io.BytesIO(ex["image"]["bytes"])), tmp, SAVE_SIZE)
+                fps.append(fingerprint(tmp))
+            if len(fps) >= n:
+                break
+    hit = int(is_known(np.stack(fps), known).sum())
+    print(f"[openfake] kontrola filtra: rozpoznano {hit}/{len(fps)} obrazow z poczatku strumienia")
+    if hit < len(fps) / 2:
+        raise SystemExit("[openfake] poczatek strumienia nie pasuje do zbioru, wiec nie da sie potwierdzic, "
+                         "ze nowe obrazy sa spoza treningu. Wklej ten komunikat w czacie.")
+
+
+def drop_known(rows, out_dir, known):
+    """Usuwa wszystkie wersje obrazow, ktore byly juz w zbiorze."""
+    orig = [r for r in rows if r["variant"] == "orig"]
+    if not orig:
+        return rows
+    hit = is_known(np.stack([fingerprint(os.path.join(out_dir, r["path"])) for r in orig]), known)
+    bad = {r["uid"] for r, h in zip(orig, hit) if h}
+    for r in rows:
+        if r["uid"] in bad:
+            os.remove(os.path.join(out_dir, r["path"]))
+    print(f"   odrzucono {len(bad)}/{len(orig)} obrazow obecnych juz w zbiorze")
+    return [r for r in rows if r["uid"] not in bad]
+
+
+def openfake_tasks(path, shard, out_dir, c, args, known_gens):
     import pyarrow.parquet as pq
     row = -1
     for b in pq.ParquetFile(path).iter_batches(batch_size=16, columns=["image", "label", "model"]):
@@ -251,6 +336,8 @@ def openfake_tasks(path, shard, out_dir, c, args):
             real = str(ex["label"]).lower() == "real"
             model = str(ex["model"]).lower()
             gen = "real" if real else normalize_generator(model)
+            if gen not in known_gens:                      # generator nieobecny w treningu (nowszy niz zbior)
+                continue
             if real:
                 pair = not is_square(w, h) and c.get(model, 0) < args.pairs
                 scale = pair and min(w, h) >= 1200
@@ -283,19 +370,25 @@ def run_tasks(pool, tasks):
 
 
 def build_openfake(args, pool, parts):
-    files = list_parquet(OPENFAKE, OPENFAKE_REV, "core/train-")
-    print(f"[openfake] rewizja {OPENFAKE_REV[:8]}, plikow: {len(files)}; biore od nr {args.first_shard}")
+    from train import prepare_image_root
+    rev = resolve_revision(OPENFAKE, OPENFAKE_REV)
+    files = list_parquet(OPENFAKE, rev, "core/train-")
+    print(f"[openfake] rewizja {rev[:8]}, plikow: {len(files)}; biore od nr {args.first_shard}")
     if args.first_shard * 1000 < 120000 and args.first_shard > 0:
         raise SystemExit("--first-shard zbyt niski: moglby siegnac wierszy uzytych w treningu")
     todo = list(range(args.first_shard, min(args.first_shard + args.max_shards, len(files))))
     tmp = os.path.join(args.work_dir, "_tmp")
+    root = prepare_image_root(args.data_root, args.local_root)
+    known_gens = set(pd.read_csv(os.path.join(root, "manifests", "train.csv")).generator) | {"real", "imagen"}
+    known = known_fingerprints(args, pool, root)
+    check_first_rows(args, files[0], rev, known)
     with ThreadPoolExecutor(1) as bg:                       # kolejny plik pobiera sie w tle
         nxt = {}
 
         def ask(i):
             dst = os.path.join(parts, f"of_{i:03d}.tar")
             if i in todo and i not in nxt and not os.path.exists(dst):
-                nxt[i] = bg.submit(fetch, OPENFAKE, files[i], OPENFAKE_REV, tmp)
+                nxt[i] = bg.submit(fetch, OPENFAKE, files[i], rev, tmp)
 
         for i in todo:
             meta = load_meta(args)
@@ -314,7 +407,8 @@ def build_openfake(args, pool, parts):
             t1 = time.time()
             out_dir = os.path.join(args.work_dir, f"of_{i:03d}")
             os.makedirs(out_dir, exist_ok=True)
-            rows = run_tasks(pool, openfake_tasks(path, i, out_dir, c, args))
+            rows = run_tasks(pool, openfake_tasks(path, i, out_dir, c, args, known_gens))
+            rows = drop_known(rows, out_dir, known)
             save_part(out_dir, rows, dst)
             open(os.path.join(out_dir, ".ok"), "w").close()
             os.remove(path)
